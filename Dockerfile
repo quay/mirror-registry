@@ -108,4 +108,4 @@ RUN tar -cvf image-archive.tar quay.tar redis.tar pause.tar
 RUN tar -czvf mirror-registry.tar.gz image-archive.tar execution-environment.tar mirror-registry sqlite3.tar
 
 # Test the exact OMR 2.0.13 Konflux release candidate without rebuilding it.
-FROM quay.io/redhat-user-workloads/quay-eng-tenant/mirror-registry-v2-0@sha256:bf6ddbc849559e5912623d4b21c78994b30122b1fa07332d2546171ef5a91b76 AS release
+FROM quay.io/redhat-user-workloads/quay-eng-tenant/mirror-registry-v2-0@sha256:79f16034ccc6300f1e79ab12565a7055166985c87de0c27b1019389b88ac1cc7 AS release
