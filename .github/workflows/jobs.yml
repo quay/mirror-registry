@@ -109,10 +109,15 @@ jobs:
         installer-type: ["online", "offline"]
     steps:
       - name: Checkout PR
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        # PR code is only executed in this privileged pull_request_target
+        # workflow after a maintainer adds the ok-to-test label. The explicit
+        # opt-out below is required by actions/checkout >= v5 to check out the
+        # fork PR head ref in a privileged workflow.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: contains(github.event.pull_request.labels.*.name, 'ok-to-test')
         with:
           ref: ${{ github.event.pull_request.head.sha }}
+          allow-unsafe-pr-checkout: true
           persist-credentials: false
 
       - name: Checkout base branch
