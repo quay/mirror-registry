@@ -1,0 +1,114 @@
+name: "Gate privileged runs on ok-to-test label"
+description: >-
+  Determines whether a privileged workflow_run-triggered run may execute pull
+  request code. Approves tag pushes and manual dispatches unconditionally;
+  for pull request runs, requires the ok-to-test label to have been added
+  AFTER the current head commit was pushed, so approval granted for one
+  commit can never cover a later one.
+inputs:
+  event-name:
+    description: "github.event_name of the calling workflow"
+    required: true
+  triggering-event:
+    description: "github.event.workflow_run.event (empty when not a workflow_run)"
+    required: false
+    default: ""
+  triggering-conclusion:
+    description: "github.event.workflow_run.conclusion (empty when not a workflow_run)"
+    required: false
+    default: ""
+  head-sha:
+    description: "github.event.workflow_run.head_sha (empty when not a workflow_run)"
+    required: false
+    default: ""
+  github-token:
+    description: "Token used for API access"
+    required: true
+outputs:
+  pr-number:
+    description: "Open PR number for the head SHA (empty when not a PR run)"
+    value: ${{ steps.find_pr.outputs.pr_number }}
+  base-ref:
+    description: "Base branch of the PR (empty when not a PR run)"
+    value: ${{ steps.find_pr.outputs.base_ref }}
+  is-pr:
+    description: "true when running for a pull request"
+    value: ${{ steps.gate.outputs.is_pr }}
+  approved:
+    description: "true when the run may execute PR code"
+    value: ${{ steps.gate.outputs.approved }}
+runs:
+  using: "composite"
+  steps:
+    - name: Find PR for head SHA
+      id: find_pr
+      # The pull_requests array of a workflow_run event is always empty for
+      # fork PRs, so the PR must be looked up via the head SHA.
+      if: ${{ inputs.event-name == 'workflow_run' && inputs.triggering-event == 'pull_request' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        HEAD_SHA: ${{ inputs.head-sha }}
+      run: |
+        set -euo pipefail
+        pr_json=$(gh api "repos/${{ github.repository }}/commits/$HEAD_SHA/pulls" 2>/dev/null || echo '[]')
+        pr_number=$(jq -r '[.[] | select(.state == "open")][0].number // ""' <<<"$pr_json")
+        base_ref=$(jq -r '[.[] | select(.state == "open")][0].base.ref // ""' <<<"$pr_json")
+        echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
+        echo "base_ref=$base_ref" >> "$GITHUB_OUTPUT"
+        if [ -n "$pr_number" ]; then
+          echo "Found PR #$pr_number (base: $base_ref) for $HEAD_SHA."
+        else
+          echo "No open PR for $HEAD_SHA."
+        fi
+
+    - name: Decide approval
+      id: gate
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR_NUMBER: ${{ steps.find_pr.outputs.pr_number }}
+        HEAD_SHA: ${{ inputs.head-sha }}
+        EVENT_NAME: ${{ inputs.event-name }}
+        TRIGGERING_EVENT: ${{ inputs.triggering-event }}
+        TRIGGERING_CONCLUSION: ${{ inputs.triggering-conclusion }}
+      run: |
+        set -euo pipefail
+        approved=false
+        is_pr=false
+
+        if [ "$EVENT_NAME" != "workflow_run" ]; then
+          # Tag pushes and manual dispatches are already trusted contexts.
+          approved=true
+        elif [ "$TRIGGERING_EVENT" != "pull_request" ] || [ "$TRIGGERING_CONCLUSION" != "success" ]; then
+          echo "Skipping: the triggering PR Check run was not a successful pull_request run."
+        elif [ -z "$PR_NUMBER" ]; then
+          echo "Skipping: no open PR for $HEAD_SHA."
+        else
+          is_pr=true
+          # The label must have been added after the current head commit was
+          # pushed. This makes the label a one-shot token per commit and
+          # replaces the old remove-ok-to-test-on-synchronize workflow: a
+          # label granted for one commit can never approve a later one, even
+          # if the newer commit lands while a gated run is still executing.
+          label_added=""
+          commit_pushed=""
+          label_added=$( (gh api "repos/${{ github.repository }}/issues/$PR_NUMBER/timeline" --paginate 2>/dev/null || true) \
+            | jq -r 'if type == "array" then .[] else . end
+                     | select(.event == "labeled" and .label.name == "ok-to-test")
+                     | .created_at' 2>/dev/null | sort -r | head -1 || true)
+          commit_pushed=$(gh api "repos/${{ github.repository }}/commits/$HEAD_SHA" \
+            --jq '.commit.committer.date' 2>/dev/null || true)
+
+          if [ -z "$label_added" ] || [ -z "$commit_pushed" ]; then
+            echo "Not approved: could not determine label or commit timestamps (label added: ${label_added:-none}; commit pushed: ${commit_pushed:-unknown})."
+          elif [ "$label_added" \> "$commit_pushed" ]; then
+            approved=true
+            echo "Approved: ok-to-test label added at $label_added, after commit push at $commit_pushed."
+          else
+            echo "Not approved: ok-to-test label ($label_added) predates the head commit ($commit_pushed); re-approval is required."
+          fi
+        fi
+
+        echo "is_pr=$is_pr" >> "$GITHUB_OUTPUT"
+        echo "approved=$approved" >> "$GITHUB_OUTPUT"

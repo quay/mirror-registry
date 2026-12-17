@@ -1,23 +1,45 @@
 name: "Extended Tests"
 
 on:
-  pull_request_target:
-    types: [labeled]
-    branches:
-      - main
-      - mirror-registry-*
+  # Privileged extended install tests for pull requests. PR Check (plain
+  # pull_request) runs the untrusted code first without secrets; this
+  # workflow only runs it after the ok-to-test gate passes.
+  # See .github/actions/gate.
+  workflow_run:
+    workflows: ["PR Check"]
+    types: [completed]
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
-  group: extended-tests
+  group: extended-tests-${{ github.event.workflow_run.head_sha || github.ref }}
 
 jobs:
+  gate:
+    name: "Gate"
+    runs-on: ubuntu-latest
+    outputs:
+      pr-number: ${{ steps.gate.outputs.pr-number }}
+      base-ref: ${{ steps.gate.outputs.base-ref }}
+      is-pr: ${{ steps.gate.outputs.is-pr }}
+      approved: ${{ steps.gate.outputs.approved }}
+    steps:
+      - name: Gate on ok-to-test label
+        id: gate
+        uses: ./.github/actions/gate
+        with:
+          event-name: ${{ github.event_name }}
+          triggering-event: ${{ github.event.workflow_run.event }}
+          triggering-conclusion: ${{ github.event.workflow_run.conclusion }}
+          head-sha: ${{ github.event.workflow_run.head_sha }}
+          github-token: ${{ github.token }}
   pull-images:
     name: "Pull Images"
+    needs: [gate]
     runs-on: ubuntu-latest
-    if: github.repository_owner == 'quay' && contains(github.event.pull_request.labels.*.name, 'ok-to-test')
+    if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
     outputs:
       quay-image: ${{ steps.images.outputs.quay }}
       redis-image: ${{ steps.images.outputs.redis }}
@@ -27,9 +49,13 @@ jobs:
       pause-image: ${{ steps.images.outputs.pause }}
       sqlite-image: ${{ steps.images.outputs.sqlite }}
     steps:
-      - name: Checkout base branch
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Checkout PR base
+        # Under workflow_run the default checkout is the default branch, so
+        # the PR's actual base branch (which holds the .env to pull images
+        # from) must be checked out explicitly.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.gate.outputs.base-ref }}
           persist-credentials: false
 
       - name: Log into registry.redhat.io
@@ -82,18 +108,24 @@ jobs:
 
   build-installer:
     name: "Build Offline Installer"
-    needs: [pull-images]
+    needs: ["gate", "pull-images"]
     runs-on: ubuntu-latest
-    if: github.repository_owner == 'quay' && contains(github.event.pull_request.labels.*.name, 'ok-to-test')
+    if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
     steps:
       - name: Checkout PR
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        # PR code is only executed after the ok-to-test gate passes. The
+        # explicit opt-out below is required by actions/checkout >= v5 to
+        # check out the fork PR head ref in a privileged workflow.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.workflow_run.head_sha }}
+          allow-unsafe-pr-checkout: true
           persist-credentials: false
 
       - name: Set version
-        run: echo "RELEASE_VERSION=$GITHUB_REF_NAME" >>"$GITHUB_ENV"
+        # GITHUB_REF_NAME is the default branch under workflow_run, so use
+        # the PR's base branch name instead.
+        run: echo "RELEASE_VERSION=${{ needs.gate.outputs.base-ref }}" >>"$GITHUB_ENV"
 
       - name: Download images
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -130,17 +162,19 @@ jobs:
 
   test-custom-tls:
     name: "Custom TLS Certificate"
-    needs: [build-installer]
+    needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
     environment: ci-testing
     timeout-minutes: 60
-    if: github.repository_owner == 'quay' && contains(github.event.pull_request.labels.*.name, 'ok-to-test')
+    if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
     env:
       GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        # Terraform contexts come from the PR's base branch.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.gate.outputs.base-ref }}
           persist-credentials: false
 
       - name: Setup Terraform
@@ -207,17 +241,19 @@ jobs:
 
   test-root-install:
     name: "Root Install"
-    needs: [build-installer]
+    needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
     environment: ci-testing
     timeout-minutes: 60
-    if: github.repository_owner == 'quay' && contains(github.event.pull_request.labels.*.name, 'ok-to-test')
+    if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
     env:
       GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        # Terraform contexts come from the PR's base branch.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.gate.outputs.base-ref }}
           persist-credentials: false
 
       - name: Setup Terraform
@@ -300,17 +336,19 @@ jobs:
 
   test-uninstall-verification:
     name: "Uninstall Verification"
-    needs: [build-installer]
+    needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
     environment: ci-testing
     timeout-minutes: 60
-    if: github.repository_owner == 'quay' && contains(github.event.pull_request.labels.*.name, 'ok-to-test')
+    if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
     env:
       GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        # Terraform contexts come from the PR's base branch.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.gate.outputs.base-ref }}
           persist-credentials: false
 
       - name: Setup Terraform
@@ -380,17 +418,19 @@ jobs:
 
   test-custom-paths:
     name: "Custom Storage Paths"
-    needs: [build-installer]
+    needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
     environment: ci-testing
     timeout-minutes: 60
-    if: github.repository_owner == 'quay' && contains(github.event.pull_request.labels.*.name, 'ok-to-test')
+    if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
     env:
       GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        # Terraform contexts come from the PR's base branch.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.gate.outputs.base-ref }}
           persist-credentials: false
 
       - name: Setup Terraform
@@ -460,17 +500,19 @@ jobs:
 
   test-custom-hostname:
     name: "Custom Hostname"
-    needs: [build-installer]
+    needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
     environment: ci-testing
     timeout-minutes: 60
-    if: github.repository_owner == 'quay' && contains(github.event.pull_request.labels.*.name, 'ok-to-test')
+    if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
     env:
       GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        # Terraform contexts come from the PR's base branch.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.gate.outputs.base-ref }}
           persist-credentials: false
 
       - name: Setup Terraform
@@ -540,17 +582,19 @@ jobs:
 
   test-sqlite-upgrade:
     name: "SQLite-to-SQLite Upgrade"
-    needs: [build-installer]
+    needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
     environment: ci-testing
     timeout-minutes: 60
-    if: github.repository_owner == 'quay' && contains(github.event.pull_request.labels.*.name, 'ok-to-test')
+    if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
     env:
       GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        # Terraform contexts come from the PR's base branch.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.gate.outputs.base-ref }}
           persist-credentials: false
 
       - name: Setup Terraform
@@ -620,17 +664,19 @@ jobs:
 
   test-idempotent-reinstall:
     name: "Idempotent Reinstall"
-    needs: [build-installer]
+    needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
     environment: ci-testing
     timeout-minutes: 60
-    if: github.repository_owner == 'quay' && contains(github.event.pull_request.labels.*.name, 'ok-to-test')
+    if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
     env:
       GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        # Terraform contexts come from the PR's base branch.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.gate.outputs.base-ref }}
           persist-credentials: false
 
       - name: Setup Terraform
@@ -700,17 +746,19 @@ jobs:
 
   test-tls-mismatch:
     name: "TLS Hostname Mismatch"
-    needs: [build-installer]
+    needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
     environment: ci-testing
     timeout-minutes: 60
-    if: github.repository_owner == 'quay' && contains(github.event.pull_request.labels.*.name, 'ok-to-test')
+    if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
     env:
       GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        # Terraform contexts come from the PR's base branch.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.gate.outputs.base-ref }}
           persist-credentials: false
 
       - name: Setup Terraform
@@ -777,17 +825,19 @@ jobs:
 
   test-error-paths:
     name: "Error Handling"
-    needs: [build-installer]
+    needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
     environment: ci-testing
     timeout-minutes: 60
-    if: github.repository_owner == 'quay' && contains(github.event.pull_request.labels.*.name, 'ok-to-test')
+    if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
     env:
       GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        # Terraform contexts come from the PR's base branch.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.gate.outputs.base-ref }}
           persist-credentials: false
 
       - name: Setup Terraform
@@ -860,17 +910,19 @@ jobs:
 
   test-nonstandard-port:
     name: "Non-Standard Port"
-    needs: [build-installer]
+    needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
     environment: ci-testing
     timeout-minutes: 60
-    if: github.repository_owner == 'quay' && contains(github.event.pull_request.labels.*.name, 'ok-to-test')
+    if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
     env:
       GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        # Terraform contexts come from the PR's base branch.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.gate.outputs.base-ref }}
           persist-credentials: false
 
       - name: Setup Terraform
@@ -940,17 +992,19 @@ jobs:
 
   test-upgrade-preserves-config:
     name: "Upgrade Preserves Config"
-    needs: [build-installer]
+    needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
     environment: ci-testing
     timeout-minutes: 60
-    if: github.repository_owner == 'quay' && contains(github.event.pull_request.labels.*.name, 'ok-to-test')
+    if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
     env:
       GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        # Terraform contexts come from the PR's base branch.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.gate.outputs.base-ref }}
           persist-credentials: false
 
       - name: Setup Terraform
@@ -1020,17 +1074,19 @@ jobs:
 
   test-health-endpoint:
     name: "Health Endpoint Validation"
-    needs: [build-installer]
+    needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
     environment: ci-testing
     timeout-minutes: 60
-    if: github.repository_owner == 'quay' && contains(github.event.pull_request.labels.*.name, 'ok-to-test')
+    if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
     env:
       GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        # Terraform contexts come from the PR's base branch.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.gate.outputs.base-ref }}
           persist-credentials: false
 
       - name: Setup Terraform

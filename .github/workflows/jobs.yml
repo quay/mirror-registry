@@ -4,11 +4,12 @@ on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
-  pull_request_target:
-    types: [labeled]
-    branches:
-      - main
-      - mirror-registry-*
+  # Privileged install tests for pull requests. PR Check (plain pull_request)
+  # runs the untrusted code first without secrets; this workflow only runs it
+  # after the ok-to-test gate passes. See .github/actions/gate.
+  workflow_run:
+    workflows: ["PR Check"]
+    types: [completed]
   # Allows us to run release manually from the Actions tab
   workflow_dispatch:
     inputs:
@@ -18,15 +19,36 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
-  group: limit-to-one
+  group: limit-to-one-${{ github.event.workflow_run.head_sha || github.ref }}
 
 jobs:
+  gate:
+    name: "Gate"
+    runs-on: ubuntu-latest
+    outputs:
+      pr-number: ${{ steps.gate.outputs.pr-number }}
+      base-ref: ${{ steps.gate.outputs.base-ref }}
+      is-pr: ${{ steps.gate.outputs.is-pr }}
+      approved: ${{ steps.gate.outputs.approved }}
+    steps:
+      - name: Gate on ok-to-test label
+        id: gate
+        uses: ./.github/actions/gate
+        with:
+          event-name: ${{ github.event_name }}
+          triggering-event: ${{ github.event.workflow_run.event }}
+          triggering-conclusion: ${{ github.event.workflow_run.conclusion }}
+          head-sha: ${{ github.event.workflow_run.head_sha }}
+          github-token: ${{ github.token }}
+
   pull-images:
     name: "Pull Images"
+    needs: [gate]
     runs-on: ubuntu-latest
-    if: github.repository_owner == 'quay' && (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'ok-to-test') || github.event.inputs.version)
+    if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true'
     outputs:
       quay-image: ${{ steps.images.outputs.quay }}
       redis-image: ${{ steps.images.outputs.redis }}
@@ -36,14 +58,25 @@ jobs:
       pause-image: ${{ steps.images.outputs.pause }}
       sqlite-image: ${{ steps.images.outputs.sqlite }}
     steps:
-      - name: Checkout base branch
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        if: "!github.event.inputs.version"
+      - name: Checkout PR base
+        # Under workflow_run the default checkout is the default branch, so
+        # the PR's actual base branch (which holds the .env to pull images
+        # from) must be checked out explicitly.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.gate.outputs.is-pr == 'true'
+        with:
+          ref: ${{ needs.gate.outputs.base-ref }}
+          persist-credentials: false
+
+      - name: Checkout release ref
+        # Tag push: the default checkout is already the tag commit.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'push'
         with:
           persist-credentials: false
 
       - name: Checkout release tag
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event.inputs.version
         with:
           ref: refs/tags/${{ github.event.inputs.version }}
@@ -101,44 +134,49 @@ jobs:
 
   build-install-zip:
     name: "Build Installer"
-    needs: [pull-images]
+    needs: [gate, pull-images]
     runs-on: ubuntu-latest
-    if: github.repository_owner == 'quay' && (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'ok-to-test') || github.event.inputs.version)
+    if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true'
     strategy:
       matrix:
         installer-type: ["online", "offline"]
     steps:
       - name: Checkout PR
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        if: contains(github.event.pull_request.labels.*.name, 'ok-to-test')
+        # PR code is only executed after the ok-to-test gate passes. The
+        # explicit opt-out below is required by actions/checkout >= v5 to
+        # check out the fork PR head ref in a privileged workflow.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: needs.gate.outputs.is-pr == 'true'
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.workflow_run.head_sha }}
+          allow-unsafe-pr-checkout: true
           persist-credentials: false
 
-      - name: Checkout base branch
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Checkout release ref
+        # Tag push: the default checkout is already the tag commit.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event_name == 'push'
         with:
           persist-credentials: false
 
       - name: Checkout release tag
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: github.event.inputs.version
         with:
           ref: refs/tags/${{ github.event.inputs.version }}
           persist-credentials: false
 
-      - name: Set version from tag/branch
+      - name: Set version
         run: |
-          echo "RELEASE_VERSION=$GITHUB_REF_NAME" >>"$GITHUB_ENV"
-        if: github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'ok-to-test')
-
-      - name: Set version from input
-        run: |
-          echo "RELEASE_VERSION=$INPUT_VERSION" >>"$GITHUB_ENV"
-        if: github.event.inputs.version
-        env:
-          INPUT_VERSION: ${{ github.event.inputs.version }}
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            echo "RELEASE_VERSION=${{ github.event.inputs.version }}" >>"$GITHUB_ENV"
+          elif [ "${{ needs.gate.outputs.is-pr }}" = "true" ]; then
+            # GITHUB_REF_NAME is the default branch under workflow_run, so
+            # use the PR's base branch name instead.
+            echo "RELEASE_VERSION=${{ needs.gate.outputs.base-ref }}" >>"$GITHUB_ENV"
+          else
+            echo "RELEASE_VERSION=$GITHUB_REF_NAME" >>"$GITHUB_ENV"
+          fi
 
       - name: Download images
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -188,11 +226,11 @@ jobs:
     # receives the deployment, matching the real-world remote install topology
     # where an operator machine deploys to a separate target host.
     name: "Remote Install"
-    needs: ["build-install-zip", "pull-images"]
+    needs: ["gate", "build-install-zip", "pull-images"]
     runs-on: ubuntu-latest
     environment: ci-testing
     timeout-minutes: 90
-    if: github.repository_owner == 'quay' && contains(github.event.pull_request.labels.*.name, 'ok-to-test') # Skip on release
+    if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true' # Skip on release
     strategy:
       fail-fast: false
       matrix:
@@ -201,8 +239,10 @@ jobs:
       GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        # Terraform contexts come from the PR's base branch.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.gate.outputs.base-ref }}
           persist-credentials: false
 
       - name: Install oc
@@ -402,11 +442,11 @@ jobs:
 
   test-local-install:
     name: "Local Install"
-    needs: ["build-install-zip", "pull-images"]
+    needs: ["gate", "build-install-zip", "pull-images"]
     runs-on: ubuntu-latest
     environment: ci-testing
     timeout-minutes: 90
-    if: github.repository_owner == 'quay' && contains(github.event.pull_request.labels.*.name, 'ok-to-test') # Skip on release
+    if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true' # Skip on release
     strategy:
       fail-fast: false
       matrix:
@@ -415,8 +455,10 @@ jobs:
       GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        # Terraform contexts come from the PR's base branch.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.gate.outputs.base-ref }}
           persist-credentials: false
 
       - name: Install oc
@@ -616,7 +658,7 @@ jobs:
     if: github.repository_owner == 'quay' && (github.event_name == 'push' || github.event.inputs.version)
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -650,3 +692,26 @@ jobs:
           prerelease: true
           tag: ${{ github.event.inputs.version }}
         if: github.event.inputs.version
+
+  consume-ok-to-test-label:
+    # The ok-to-test label is a one-shot token: once a gated run has used it,
+    # remove it so that every new commit requires fresh maintainer approval.
+    # This replaces the old remove-ok-to-test-on-synchronize workflow, which
+    # relied on the (now blocked) pull_request_target event.
+    name: "Consume ok-to-test label"
+    needs: ["gate", "test-local-install", "test-remote-install"]
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    if: always() && github.repository_owner == 'quay' && github.event_name == 'workflow_run' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
+    steps:
+      - name: Remove ok-to-test label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.gate.outputs.pr-number }}
+        run: |
+          if gh api -X DELETE "repos/${{ github.repository }}/issues/$PR_NUMBER/labels/ok-to-test"; then
+            echo "Removed ok-to-test label — maintainer must re-approve before the next gated run."
+          else
+            echo "ok-to-test label was not present, nothing to remove."
+          fi
