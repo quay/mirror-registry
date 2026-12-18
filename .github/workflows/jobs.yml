@@ -804,6 +804,58 @@ jobs:
           tag: ${{ github.event.inputs.version }}
         if: github.event.inputs.version
 
+  reconcile-install-checks:
+    # An install job that never starts reports no check run, so a required
+    # check would sit at "Expected — Waiting for status to be reported"
+    # forever: exactly the symptom this migration exists to remove. That
+    # happens when the job is dropped by its concurrency group (GitHub keeps
+    # only one pending job per group) or skipped because an upstream job
+    # failed. Backfill any required check that went unreported.
+    name: "Reconcile Install Checks"
+    needs: ["gate", "test-local-install", "test-remote-install"]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+    if: always() && github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
+    steps:
+      - name: Backfill missing check runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          LOCAL_RESULT: ${{ needs.test-local-install.result }}
+          REMOTE_RESULT: ${{ needs.test-remote-install.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          reported=$(gh api --paginate \
+                       "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/check-runs" \
+                       --jq '.check_runs[].name')
+          backfill() {
+            name="$1"
+            result="$2"
+            if grep -Fxq "$name" <<<"$reported"; then
+              echo "$name already reported."
+              return
+            fi
+            # The job never got far enough to open its own check run.
+            case "$result" in
+              failure) conclusion=failure ;;
+              *)       conclusion=cancelled ;;
+            esac
+            echo "Backfilling $name as $conclusion (job result: $result)."
+            gh api -X POST "repos/$GITHUB_REPOSITORY/check-runs" \
+              -f name="$name" -f head_sha="$HEAD_SHA" \
+              -f status=completed -f conclusion="$conclusion" \
+              -f details_url="$RUN_URL" \
+              -f "output[title]=$name did not run" \
+              -f "output[summary]=The job did not start, so it reported no result. Job result: $result. See $RUN_URL" >/dev/null
+          }
+          for type in online offline; do
+            backfill "Local Install ($type)" "$LOCAL_RESULT"
+            backfill "Remote Install ($type)" "$REMOTE_RESULT"
+          done
+
   consume-ok-to-test-label:
     # The ok-to-test label is a one-shot token: once a gated run has used it,
     # remove it so that every new commit requires fresh maintainer approval.
@@ -814,7 +866,17 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write
-    if: always() && github.repository_owner == 'quay' && github.event_name == 'workflow_run' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
+    # Only consume the approval once the install suites actually reached a
+    # conclusion. If they were dropped or skipped, the maintainer's approval
+    # has not been spent and must stay on the PR.
+    if: >-
+      always()
+      && github.repository_owner == 'quay'
+      && github.event_name == 'workflow_run'
+      && needs.gate.outputs.approved == 'true'
+      && needs.gate.outputs.is-pr == 'true'
+      && contains(fromJSON('["success", "failure"]'), needs.test-local-install.result)
+      && contains(fromJSON('["success", "failure"]'), needs.test-remote-install.result)
     steps:
       - name: Remove ok-to-test label
         env:

@@ -1269,9 +1269,15 @@ jobs:
                            | map(select(.key != "gate"))
                            | map("- \(.key): \(.value.result)")
                            | join("\n")' <<<"$RESULTS")
-          if jq -e 'to_entries | map(select(.key != "gate" and .value.result != "success")) | length > 0' \
+          # A job dropped by its concurrency group reports "cancelled", and a
+          # job skipped because an upstream job failed reports "skipped".
+          # Neither means a test failed, so don't report them as failures.
+          if jq -e 'to_entries | map(select(.key != "gate" and .value.result == "failure")) | length > 0' \
                <<<"$RESULTS" >/dev/null; then
             conclusion=failure
+          elif jq -e 'to_entries | map(select(.key != "gate" and .value.result != "success")) | length > 0' \
+                 <<<"$RESULTS" >/dev/null; then
+            conclusion=cancelled
           else
             conclusion=success
           fi
