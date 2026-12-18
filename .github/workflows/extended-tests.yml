@@ -20,12 +20,24 @@ jobs:
   gate:
     name: "Gate"
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
     outputs:
       pr-number: ${{ steps.gate.outputs.pr-number }}
       base-ref: ${{ steps.gate.outputs.base-ref }}
       is-pr: ${{ steps.gate.outputs.is-pr }}
       approved: ${{ steps.gate.outputs.approved }}
     steps:
+      # A local action has to be on disk before it can be used. Under
+      # workflow_run this checks out the default branch, never PR code.
+      - name: Checkout gate action
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/actions
+
       - name: Gate on ok-to-test label
         id: gate
         uses: ./.github/actions/gate
@@ -34,6 +46,9 @@ jobs:
           triggering-event: ${{ github.event.workflow_run.event }}
           triggering-conclusion: ${{ github.event.workflow_run.conclusion }}
           head-sha: ${{ github.event.workflow_run.head_sha }}
+          head-owner: ${{ github.event.workflow_run.head_repository.owner.login }}
+          head-branch: ${{ github.event.workflow_run.head_branch }}
+          head-repo: ${{ github.event.workflow_run.head_repository.full_name }}
           github-token: ${{ github.token }}
   pull-images:
     name: "Pull Images"
@@ -110,6 +125,10 @@ jobs:
     name: "Build Offline Installer"
     needs: ["gate", "pull-images"]
     runs-on: ubuntu-latest
+    # This job checks out untrusted PR code, so it gets the narrowest
+    # token possible and no secrets or environment.
+    permissions:
+      contents: read
     if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
     steps:
       - name: Checkout PR
@@ -124,8 +143,11 @@ jobs:
 
       - name: Set version
         # GITHUB_REF_NAME is the default branch under workflow_run, so use
-        # the PR's base branch name instead.
-        run: echo "RELEASE_VERSION=${{ needs.gate.outputs.base-ref }}" >>"$GITHUB_ENV"
+        # the PR's base branch name instead. Via env, never interpolated
+        # into the shell.
+        env:
+          BASE_REF: ${{ needs.gate.outputs.base-ref }}
+        run: echo "RELEASE_VERSION=$BASE_REF" >>"$GITHUB_ENV"
 
       - name: Download images
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -164,6 +186,11 @@ jobs:
     name: "Custom TLS Certificate"
     needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
+    # Each terraform context uses fixed GCP resource names, so two runs
+    # in the same context would clobber each other.
+    concurrency:
+      group: tf-extended-tls-installer
+      cancel-in-progress: false
     environment: ci-testing
     timeout-minutes: 60
     if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
@@ -243,6 +270,11 @@ jobs:
     name: "Root Install"
     needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
+    # Each terraform context uses fixed GCP resource names, so two runs
+    # in the same context would clobber each other.
+    concurrency:
+      group: tf-extended-root-installer
+      cancel-in-progress: false
     environment: ci-testing
     timeout-minutes: 60
     if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
@@ -338,6 +370,11 @@ jobs:
     name: "Uninstall Verification"
     needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
+    # Each terraform context uses fixed GCP resource names, so two runs
+    # in the same context would clobber each other.
+    concurrency:
+      group: tf-extended-uninstall-installer
+      cancel-in-progress: false
     environment: ci-testing
     timeout-minutes: 60
     if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
@@ -420,6 +457,11 @@ jobs:
     name: "Custom Storage Paths"
     needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
+    # Each terraform context uses fixed GCP resource names, so two runs
+    # in the same context would clobber each other.
+    concurrency:
+      group: tf-extended-paths-installer
+      cancel-in-progress: false
     environment: ci-testing
     timeout-minutes: 60
     if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
@@ -502,6 +544,11 @@ jobs:
     name: "Custom Hostname"
     needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
+    # Each terraform context uses fixed GCP resource names, so two runs
+    # in the same context would clobber each other.
+    concurrency:
+      group: tf-extended-hostname-installer
+      cancel-in-progress: false
     environment: ci-testing
     timeout-minutes: 60
     if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
@@ -584,6 +631,11 @@ jobs:
     name: "SQLite-to-SQLite Upgrade"
     needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
+    # Each terraform context uses fixed GCP resource names, so two runs
+    # in the same context would clobber each other.
+    concurrency:
+      group: tf-extended-upgrade-installer
+      cancel-in-progress: false
     environment: ci-testing
     timeout-minutes: 60
     if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
@@ -666,6 +718,11 @@ jobs:
     name: "Idempotent Reinstall"
     needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
+    # Each terraform context uses fixed GCP resource names, so two runs
+    # in the same context would clobber each other.
+    concurrency:
+      group: tf-extended-reinstall-installer
+      cancel-in-progress: false
     environment: ci-testing
     timeout-minutes: 60
     if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
@@ -748,6 +805,11 @@ jobs:
     name: "TLS Hostname Mismatch"
     needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
+    # Each terraform context uses fixed GCP resource names, so two runs
+    # in the same context would clobber each other.
+    concurrency:
+      group: tf-extended-tls-mismatch-installer
+      cancel-in-progress: false
     environment: ci-testing
     timeout-minutes: 60
     if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
@@ -827,6 +889,11 @@ jobs:
     name: "Error Handling"
     needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
+    # Each terraform context uses fixed GCP resource names, so two runs
+    # in the same context would clobber each other.
+    concurrency:
+      group: tf-extended-errors-installer
+      cancel-in-progress: false
     environment: ci-testing
     timeout-minutes: 60
     if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
@@ -912,6 +979,11 @@ jobs:
     name: "Non-Standard Port"
     needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
+    # Each terraform context uses fixed GCP resource names, so two runs
+    # in the same context would clobber each other.
+    concurrency:
+      group: tf-extended-port-installer
+      cancel-in-progress: false
     environment: ci-testing
     timeout-minutes: 60
     if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
@@ -994,6 +1066,11 @@ jobs:
     name: "Upgrade Preserves Config"
     needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
+    # Each terraform context uses fixed GCP resource names, so two runs
+    # in the same context would clobber each other.
+    concurrency:
+      group: tf-extended-port-installer
+      cancel-in-progress: false
     environment: ci-testing
     timeout-minutes: 60
     if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
@@ -1076,6 +1153,11 @@ jobs:
     name: "Health Endpoint Validation"
     needs: ["gate", "build-installer"]
     runs-on: ubuntu-latest
+    # Each terraform context uses fixed GCP resource names, so two runs
+    # in the same context would clobber each other.
+    concurrency:
+      group: tf-extended-health-installer
+      cancel-in-progress: false
     environment: ci-testing
     timeout-minutes: 60
     if: github.repository_owner == 'quay' && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
@@ -1150,3 +1232,52 @@ jobs:
         shell: bash
         working-directory: ".github/workflows/extended-health-installer"
         if: always()
+
+  # Jobs in a workflow_run run attach their check runs to the default branch,
+  # so the pull request shows nothing. Mirror the results onto the PR head.
+  report:
+    name: Report Extended Test Results
+    needs:
+      - gate
+      - test-custom-tls
+      - test-root-install
+      - test-uninstall-verification
+      - test-custom-paths
+      - test-custom-hostname
+      - test-sqlite-upgrade
+      - test-idempotent-reinstall
+      - test-tls-mismatch
+      - test-error-paths
+      - test-nonstandard-port
+      - test-upgrade-preserves-config
+      - test-health-endpoint
+    if: always() && needs.gate.outputs.approved == 'true' && needs.gate.outputs.is-pr == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
+    steps:
+      - name: Report check run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RESULTS: ${{ toJSON(needs) }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          summary=$(jq -r 'to_entries
+                           | map(select(.key != "gate"))
+                           | map("- \(.key): \(.value.result)")
+                           | join("\n")' <<<"$RESULTS")
+          if jq -e 'to_entries | map(select(.key != "gate" and .value.result != "success")) | length > 0' \
+               <<<"$RESULTS" >/dev/null; then
+            conclusion=failure
+          else
+            conclusion=success
+          fi
+          gh api -X POST "repos/$GITHUB_REPOSITORY/check-runs" \
+            -f name="Extended Tests" -f head_sha="$HEAD_SHA" \
+            -f status=completed -f conclusion="$conclusion" \
+            -f details_url="$RUN_URL" \
+            -f "output[title]=Extended tests: $conclusion" \
+            -f "output[summary]=$summary" >/dev/null
