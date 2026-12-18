@@ -828,21 +828,46 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          reported=$(gh api --paginate \
+          # Match on name AND status. A check that was opened and then
+          # stranded at in_progress (runner lost, or a hard cancel that
+          # killed the always() step) blocks branch protection exactly like
+          # a missing one, so name alone is not enough to decide.
+          existing=$(gh api --paginate \
                        "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/check-runs" \
-                       --jq '.check_runs[].name')
+                       --jq '.check_runs[] | {name, id, status, details_url}' |
+                     jq -s '.')
+
           backfill() {
             name="$1"
             result="$2"
-            if grep -Fxq "$name" <<<"$reported"; then
-              echo "$name already reported."
-              return
-            fi
-            # The job never got far enough to open its own check run.
             case "$result" in
               failure) conclusion=failure ;;
               *)       conclusion=cancelled ;;
             esac
+
+            # Branch protection looks at the most recent check run of a given
+            # name, so only that one matters.
+            latest=$(jq -c --arg n "$name" \
+                       'map(select(.name == $n)) | sort_by(.id) | last // empty' \
+                       <<<"$existing")
+
+            if [ -n "$latest" ]; then
+              if [ "$(jq -r '.status' <<<"$latest")" = "completed" ]; then
+                echo "$name already reported."
+                return
+              fi
+              # Runs for one head SHA are serialized by the workflow-level
+              # concurrency group, and this job needs both install jobs, so
+              # nothing can still be writing to this check: it is stranded.
+              id=$(jq -r '.id' <<<"$latest")
+              echo "Completing stranded $name (id $id) as $conclusion."
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/check-runs/$id" \
+                -f status=completed -f conclusion="$conclusion" \
+                -f "output[title]=$name did not finish" \
+                -f "output[summary]=The job stopped before reporting a result. Job result: $result. See $RUN_URL" >/dev/null
+              return
+            fi
+
             echo "Backfilling $name as $conclusion (job result: $result)."
             gh api -X POST "repos/$GITHUB_REPOSITORY/check-runs" \
               -f name="$name" -f head_sha="$HEAD_SHA" \
@@ -851,6 +876,7 @@ jobs:
               -f "output[title]=$name did not run" \
               -f "output[summary]=The job did not start, so it reported no result. Job result: $result. See $RUN_URL" >/dev/null
           }
+
           for type in online offline; do
             backfill "Local Install ($type)" "$LOCAL_RESULT"
             backfill "Remote Install ($type)" "$REMOTE_RESULT"
