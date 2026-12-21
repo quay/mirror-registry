@@ -49,6 +49,15 @@ jobs:
           ref: refs/tags/${{ github.event.inputs.version }}
           persist-credentials: false
 
+      - name: Resolve PR Quay image
+        if: github.event_name == 'pull_request_target'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          image=$(bash .github/scripts/resolve-pr-quay-image.sh)
+          echo "PR_QUAY_IMAGE=$image" >> "$GITHUB_ENV"
+
       - name: Log into docker for registry.redhat.io
         uses: docker/login-action@465a07811f14bebb1938fbed4728c6a1ff8901fc # v2
         with:
@@ -60,8 +69,13 @@ jobs:
         id: images
         run: |
           get_env() { grep "^$1=" .env | head -1 | cut -d= -f2-; }
-          # Pull images used as Dockerfile FROM stages (from .env)
-          for var in QUAY_IMAGE REDIS_IMAGE EE_BASE_IMAGE EE_BUILDER_IMAGE PAUSE_IMAGE; do
+          # Only Quay follows the reviewed PR; other images retain the trusted .env values.
+          QUAY_IMAGE="${PR_QUAY_IMAGE:-$(get_env QUAY_IMAGE)}"
+          echo "QUAY_IMAGE=$QUAY_IMAGE" >> "$GITHUB_ENV"
+          echo "Pulling QUAY_IMAGE=$QUAY_IMAGE"
+          docker pull "$QUAY_IMAGE"
+          # Pull remaining images used as Dockerfile FROM stages (from .env).
+          for var in REDIS_IMAGE EE_BASE_IMAGE EE_BUILDER_IMAGE PAUSE_IMAGE; do
             ref=$(get_env "$var")
             echo "Pulling $var=$ref"
             docker pull "$ref"
@@ -70,7 +84,7 @@ jobs:
           docker pull registry.redhat.io/ubi8:latest
           docker pull registry.access.redhat.com/ubi8:latest
           docker pull registry.access.redhat.com/ubi8-minimal:latest
-          echo "quay=$(get_env QUAY_IMAGE)" >> "$GITHUB_OUTPUT"
+          echo "quay=$QUAY_IMAGE" >> "$GITHUB_OUTPUT"
           echo "redis=$(get_env REDIS_IMAGE)" >> "$GITHUB_OUTPUT"
           echo "ee=$(get_env EE_IMAGE)" >> "$GITHUB_OUTPUT"
           echo "ee_base=$(get_env EE_BASE_IMAGE)" >> "$GITHUB_OUTPUT"
@@ -82,7 +96,7 @@ jobs:
         run: |
           get_env() { grep "^$1=" .env | head -1 | cut -d= -f2-; }
           docker save \
-            $(get_env QUAY_IMAGE) \
+            "$QUAY_IMAGE" \
             $(get_env REDIS_IMAGE) \
             $(get_env EE_BASE_IMAGE) \
             $(get_env EE_BUILDER_IMAGE) \
