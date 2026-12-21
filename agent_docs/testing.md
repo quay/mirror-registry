@@ -33,6 +33,21 @@ Both online and offline installers are tested with:
 - **Remote Install**: CLI runs locally, deploys to remote VM via SSH
 - **Local Install**: CLI runs on the target VM itself
 
+### Image Upgrade Validation
+
+Use a validation PR to exercise the installer suites after an image update and
+keep any required compatibility fixes together. Before considering the new image
+validated:
+
+- Confirm the image-pull and build logs reference the intended `QUAY_IMAGE` tag.
+- Verify both online and offline installer builds succeed.
+- Verify local and remote installation for both installer types.
+- Review the extended suite, including TLS, storage, health, and upgrade tests.
+- Record the tested image tag, PR commit, and any unresolved failures in the PR.
+
+Apply `ok-to-test` to start the Actions suites. After pushing fixes, review the new
+commit and reapply the label so the results cover that exact revision.
+
 ### Test Scenarios
 
 Each test run verifies:
