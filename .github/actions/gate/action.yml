@@ -1,0 +1,153 @@
+name: "Gate privileged runs on ok-to-test label"
+description: >-
+  Determines whether a privileged workflow_run-triggered run may execute pull
+  request code. Approves tag pushes and manual dispatches unconditionally;
+  for pull request runs, requires the ok-to-test label to be currently on the
+  PR and to have been added after this commit first appeared on GitHub.
+inputs:
+  event-name:
+    description: "github.event_name of the calling workflow"
+    required: true
+  triggering-event:
+    description: "github.event.workflow_run.event (empty when not a workflow_run)"
+    required: false
+    default: ""
+  triggering-conclusion:
+    description: "github.event.workflow_run.conclusion (empty when not a workflow_run)"
+    required: false
+    default: ""
+  head-sha:
+    description: "github.event.workflow_run.head_sha"
+    required: false
+    default: ""
+  head-owner:
+    description: "github.event.workflow_run.head_repository.owner.login"
+    required: false
+    default: ""
+  head-branch:
+    description: "github.event.workflow_run.head_branch"
+    required: false
+    default: ""
+  head-repo:
+    description: "github.event.workflow_run.head_repository.full_name"
+    required: false
+    default: ""
+  github-token:
+    description: "Token used for API access (needs pull-requests: read, actions: read)"
+    required: true
+outputs:
+  pr-number:
+    description: "Open PR number for the head SHA (empty when not a PR run)"
+    value: ${{ steps.gate.outputs.pr-number }}
+  base-ref:
+    description: "Base branch of the PR (empty when not a PR run)"
+    value: ${{ steps.gate.outputs.base-ref }}
+  is-pr:
+    description: "true when running for a pull request"
+    value: ${{ steps.gate.outputs.is-pr }}
+  approved:
+    description: "true when the run may execute PR code"
+    value: ${{ steps.gate.outputs.approved }}
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve pull request and decide approval
+      id: gate
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        EVENT_NAME: ${{ inputs.event-name }}
+        TRIGGERING_EVENT: ${{ inputs.triggering-event }}
+        TRIGGERING_CONCLUSION: ${{ inputs.triggering-conclusion }}
+        SHA: ${{ inputs.head-sha }}
+        OWNER: ${{ inputs.head-owner }}
+        BRANCH: ${{ inputs.head-branch }}
+        HEAD_REPO: ${{ inputs.head-repo }}
+      run: |
+        set -euo pipefail
+
+        emit() {
+          {
+            echo "pr-number=${1}"
+            echo "base-ref=${2}"
+            echo "is-pr=${3}"
+            echo "approved=${4}"
+          } >>"$GITHUB_OUTPUT"
+          exit 0
+        }
+
+        # Tag pushes and manual dispatches already run from trusted refs.
+        if [ "$EVENT_NAME" != "workflow_run" ]; then
+          emit "" "" false true
+        fi
+
+        if [ "$TRIGGERING_EVENT" != "pull_request" ] || [ "$TRIGGERING_CONCLUSION" != "success" ]; then
+          echo "Skipping: the triggering PR Check run was not a successful pull_request run."
+          emit "" "" false false
+        fi
+
+        # workflow_run.pull_requests is always empty for fork heads, and the
+        # commit's associated-pulls endpoint returns nothing for them either,
+        # so the PR has to be matched by head owner, branch and SHA.
+        pr=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" \
+               -f state=open -f per_page=100 -f head="$OWNER:$BRANCH" |
+             jq -r --arg sha "$SHA" --arg repo "$HEAD_REPO" \
+               'first(.[] | select(.head.sha == $sha and .head.repo.full_name == $repo) | .number) // empty')
+        if [ -z "$pr" ]; then
+          echo "Skipping: no open PR whose head is $SHA on $HEAD_REPO ($BRANCH)."
+          emit "" "" false false
+        fi
+
+        # The PR can be closed, retargeted or pushed to after the list call,
+        # so re-read it and confirm this SHA is still its head.
+        current=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr")
+        if ! jq -e --arg sha "$SHA" --arg repo "$HEAD_REPO" \
+               '.state == "open" and .head.sha == $sha and .head.repo.full_name == $repo' \
+               <<<"$current" >/dev/null; then
+          echo "Skipping: PR #$pr is no longer open at $SHA."
+          emit "" "" false false
+        fi
+
+        base_ref=$(jq -r '.base.ref' <<<"$current")
+        case "$base_ref" in
+          main|mirror-registry-*) ;;
+          *)
+            echo "Skipping: PR #$pr targets unsupported base branch $base_ref."
+            emit "" "" false false
+            ;;
+        esac
+
+        # The label must still be on the PR. The consume job removes it after
+        # a gated run, so a replay (for example closing and reopening the PR,
+        # which re-runs PR Check on the same SHA) cannot reuse an old label.
+        if ! jq -e '[.labels[].name] | index("ok-to-test")' <<<"$current" >/dev/null; then
+          echo "Not approved: PR #$pr does not currently carry the ok-to-test label."
+          emit "$pr" "$base_ref" true false
+        fi
+
+        label_added=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$pr/timeline" \
+                        --jq '.[] | select(.event == "labeled" and .label.name == "ok-to-test") | .created_at' |
+                      sort | tail -1)
+
+        # When this commit first appeared on GitHub. The commit's own
+        # committer date cannot be used: it is git metadata the PR author
+        # sets, so a backdated commit would otherwise inherit an older
+        # approval.
+        first_seen=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/runs" \
+                       -f head_sha="$SHA" -f event=pull_request -f per_page=100 |
+                     jq -r '[.workflow_runs[]
+                             | select(.path == ".github/workflows/pr-check.yml")
+                             | .created_at] | sort | first // empty')
+
+        if [ -z "$label_added" ] || [ -z "$first_seen" ]; then
+          echo "Not approved: could not determine the label time (${label_added:-none}) or the first PR Check run for $SHA (${first_seen:-none})."
+          emit "$pr" "$base_ref" true false
+        fi
+
+        if [[ "$label_added" > "$first_seen" ]]; then
+          echo "Approved: ok-to-test added at $label_added, after $SHA first appeared at $first_seen."
+          emit "$pr" "$base_ref" true true
+        fi
+
+        echo "Not approved: ok-to-test ($label_added) predates commit $SHA ($first_seen); re-approval is required."
+        emit "$pr" "$base_ref" true false
