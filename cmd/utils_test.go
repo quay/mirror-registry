@@ -124,6 +124,7 @@ func TestGetImageMetadata(t *testing.T) {
 func TestQuayImageImportPythonEnvironment(t *testing.T) {
 	// Match the published Quay 3.12.26 environment so its startup scripts can
 	// find the Python interpreter and dependencies, including jinja2.
+	// Installer CI covers runtime startup for both local and remote imports.
 	want := map[string]string{
 		"PATH":                        "/opt/app-root/bin:/app/bin/:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 		"PYTHON_VERSION":              "3.12",
