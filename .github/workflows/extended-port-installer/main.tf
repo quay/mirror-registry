@@ -12,6 +12,12 @@ variable "SSH_PUBLIC_KEY" {
   type = string
 }
 
+variable "RESOURCE_SUFFIX" {
+  description = "Distinct resource names and firewall tags for jobs sharing this context"
+  type        = string
+  default     = "extended-port"
+}
+
 provider "google" {
 
   project = "quay-devel"
@@ -21,11 +27,11 @@ provider "google" {
 }
 
 resource "google_compute_network" "vpc_network_extended_port" {
-  name = "terraform-network-extended-port"
+  name = "terraform-network-${var.RESOURCE_SUFFIX}"
 }
 
 resource "google_compute_instance" "vm_instance_extended_port" {
-  name         = "mirror-ci-rhel-extended-port"
+  name         = "mirror-ci-rhel-${var.RESOURCE_SUFFIX}"
   machine_type = "e2-standard-4"
 
   boot_disk {
@@ -35,7 +41,7 @@ resource "google_compute_instance" "vm_instance_extended_port" {
     }
   }
 
-  tags = ["mirror-ci-rhel-extended-port"]
+  tags = ["mirror-ci-rhel-${var.RESOURCE_SUFFIX}"]
 
   network_interface {
     network = google_compute_network.vpc_network_extended_port.name
@@ -60,7 +66,7 @@ resource "google_compute_instance" "vm_instance_extended_port" {
 }
 
 resource "google_compute_firewall" "ssh-rule-extended-port" {
-  name    = "vm-ssh-extended-port"
+  name    = "vm-ssh-${var.RESOURCE_SUFFIX}"
   network = google_compute_network.vpc_network_extended_port.name
   allow {
     protocol = "tcp"
@@ -69,7 +75,7 @@ resource "google_compute_firewall" "ssh-rule-extended-port" {
   allow {
     protocol = "icmp"
   }
-  target_tags   = ["mirror-ci-rhel-extended-port"]
+  target_tags   = ["mirror-ci-rhel-${var.RESOURCE_SUFFIX}"]
   source_ranges = ["0.0.0.0/0"]
 }
 
