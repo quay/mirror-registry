@@ -10,11 +10,13 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"gopkg.in/yaml.v3"
 )
 
 func TestPathExists(t *testing.T) {
@@ -117,6 +119,61 @@ func TestGetImageMetadata(t *testing.T) {
 			t.Errorf("getImageMetadata for unknown app = %q, want empty", result)
 		}
 	})
+}
+
+func TestQuayImageImportPythonEnvironment(t *testing.T) {
+	// Match the published Quay 3.12.26 environment so its startup scripts can
+	// find the Python interpreter and dependencies, including jinja2.
+	want := map[string]string{
+		"PATH":                        "/opt/app-root/bin:/app/bin/:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"PYTHON_VERSION":              "3.12",
+		"PYTHONUSERBASE":              "/app",
+		"PYTHONPATH":                  "/opt/app-root/lib64/python3.12/site-packages:/opt/app-root/lib/python3.12/site-packages:/quay-registry",
+		"PYTHONUSERBASE_SITE_PACKAGE": "/opt/app-root/lib/python3.12/site-packages",
+	}
+	commands := map[string]string{
+		"local Go import": getImageMetadata("quay", "registry.redhat.io/quay/quay-rhel8:v3.12.26", "/tmp/quay.tar"),
+	}
+
+	data, err := os.ReadFile("../ansible-runner/context/app/project/roles/mirror_appliance/tasks/autodetect-image-archive.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tasks []struct {
+		Name  string `yaml:"name"`
+		Shell struct {
+			Cmd string `yaml:"cmd"`
+		} `yaml:"shell"`
+	}
+	if err := yaml.Unmarshal(data, &tasks); err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range tasks {
+		if task.Name == "Loading Quay if quay.tar exists" {
+			commands["remote Ansible import"] = task.Shell.Cmd
+		}
+	}
+	if commands["remote Ansible import"] == "" {
+		t.Fatal("Ansible Quay image import command not found")
+	}
+
+	envChange := regexp.MustCompile(`--change 'ENV ([A-Z_]+)=([^']*)'`)
+	for name, command := range commands {
+		t.Run(name, func(t *testing.T) {
+			env := make(map[string]string)
+			for _, match := range envChange.FindAllStringSubmatch(command, -1) {
+				if _, exists := env[match[1]]; exists {
+					t.Errorf("duplicate environment variable %s", match[1])
+				}
+				env[match[1]] = match[2]
+			}
+			for key, value := range want {
+				if env[key] != value {
+					t.Errorf("%s = %q; want %q", key, env[key], value)
+				}
+			}
+		})
+	}
 }
 
 // generateTestCertificate creates a self-signed cert/key pair for testing.

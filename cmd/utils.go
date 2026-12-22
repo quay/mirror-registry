@@ -274,10 +274,11 @@ func getImageMetadata(app, imageName, archivePath string) string {
 					--change 'CMD ["run-redis"]' \
 					- ` + imageName + ` < ` + archivePath
 	case "quay":
-		// quay.io
+		// Preserve the published Quay image's Python startup environment.
 		statement = `/usr/bin/podman image import \
 					--change 'ENV container=oci' \
-					--change 'ENV PATH=/opt/app-root/bin:/opt/app-root/src/.local/bin:/opt/app-root/src/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+					--change 'ENV PATH=/opt/app-root/bin:/app/bin/:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin' \
+					--change 'ENV PYTHON_VERSION=3.12' \
 					--change 'ENV PYTHONUNBUFFERED=1' \
 					--change 'ENV PYTHONIOENCODING=UTF-8' \
 					--change 'ENV LC_ALL=C.UTF-8' \
@@ -288,6 +289,7 @@ func getImageMetadata(app, imageName, archivePath string) string {
 					--change 'ENV QUAYPATH=/quay-registry' \
 					--change 'ENV PYTHONUSERBASE=/app' \
 					--change 'ENV PYTHONPATH=/opt/app-root/lib64/python3.12/site-packages:/opt/app-root/lib/python3.12/site-packages:/quay-registry' \
+					--change 'ENV PYTHONUSERBASE_SITE_PACKAGE=/opt/app-root/lib/python3.12/site-packages' \
 					--change 'ENV TZ=UTC' \
 					--change 'ENV RED_HAT_QUAY=true' \
 					--change 'ENTRYPOINT=["dumb-init","--","/quay-registry/quay-entrypoint.sh"]' \
