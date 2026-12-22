@@ -22,6 +22,31 @@ Pipeline uses `concurrency: group: limit-to-one` to prevent parallel runs.
 
 ## Integration Tests
 
+### PR Quay Image Resolution
+
+For approved PRs, both Actions installer workflows fetch only `.env` from the
+exact PR head SHA. The trusted resolver in `.github/scripts/resolve-pr-quay-image.sh`
+parses `QUAY_IMAGE` as data and permits only versioned tags from
+`registry.redhat.io/quay/quay-rhel8`. Missing, duplicate, or invalid values and API
+errors fail the job rather than falling back to the base branch's Quay image.
+
+The resolved image is used for pulling, archiving, installer build arguments,
+and online-test pre-pulls. Other image variables and credentialed job code still
+come from the trusted base checkout. Release runs retain the image selection
+from their checked-out release tag.
+
+Run the resolver and workflow-propagation tests without Docker, GitHub access,
+or cloud credentials:
+
+```bash
+go test ./test/ci -v
+```
+
+These tests also run as part of `go test ./...` in PR Check. Changes to the
+`pull_request_target` workflow must land in the base branch before they affect
+other PR runs. This resolver does not change the separate Prow configuration in
+`openshift/release`.
+
 ### Requirements
 
 - PRs require the `ok-to-test` label to trigger integration tests
